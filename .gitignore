@@ -1,0 +1,15 @@
+# 環境変数（トークン漏洩防止のため必ず除外）
+.env
+
+# Python仮想環境・キャッシュ
+venv/
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# IDE・OS固有ファイル
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
