@@ -1,32 +1,15 @@
 import logging
-import os
-from pathlib import Path
 from typing import Optional
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from message.message_loader import get_message
+from utils.bot_helpers import discover_extensions, get_dev_guild
+from utils.error_handlers import send_ephemeral
+
 logger = logging.getLogger("bot.reload")
-
-COGS_DIR = Path(__file__).resolve().parent
-
-
-def get_dev_guild() -> Optional[discord.Object]:
-    """DEV_GUILD_ID が設定されていれば discord.Object を返す。"""
-    raw = os.getenv("DEV_GUILD_ID", "").strip()
-    return discord.Object(id=int(raw)) if raw.isdigit() else None
-
-
-def discover_extensions(cogs_dir: Path = COGS_DIR) -> list[str]:
-    if not cogs_dir.exists():
-        return []
-    extensions: list[str] = []
-    for path in sorted(cogs_dir.glob("*.py")):
-        if path.name.startswith("_"):
-            continue
-        extensions.append(f"cogs.{path.stem}")
-    return extensions
 
 
 class NotBotOwner(app_commands.CheckFailure):
@@ -38,7 +21,7 @@ async def is_bot_owner(interaction: discord.Interaction) -> bool:
     client = interaction.client
     if hasattr(client, "is_owner") and await client.is_owner(interaction.user):
         return True
-    raise NotBotOwner("このコマンドはBotオーナーのみ実行できます。")
+    raise NotBotOwner(get_message("common", "owner_only_error"))
 
 
 async def cog_name_autocomplete(
@@ -103,22 +86,7 @@ class ReloadCog(commands.Cog):
                 dev_synced = await self.bot.tree.sync(guild=dev_guild)
                 results.append(f"🔄 管理サーバーコマンド同期完了（{len(dev_synced)} 件）")
 
-        await interaction.followup.send("\n".join(results), ephemeral=True)
-
-    @reload_cogs.error
-    async def reload_cogs_error(
-        self,
-        interaction: discord.Interaction,
-        error: app_commands.AppCommandError,
-    ) -> None:
-        if isinstance(error, NotBotOwner):
-            message = "このコマンドはBotオーナーのみ実行できます。"
-            if interaction.response.is_done():
-                await interaction.followup.send(message, ephemeral=True)
-            else:
-                await interaction.response.send_message(message, ephemeral=True)
-            return
-        raise error
+        await send_ephemeral(interaction, "\n".join(results))
 
 
 async def setup(bot: commands.Bot) -> None:

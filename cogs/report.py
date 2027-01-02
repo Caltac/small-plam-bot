@@ -1,27 +1,14 @@
-from typing import Optional
+import math
 
 import discord
 from discord.ext import commands
 
-from guild_config import get_guild_config
 from message.message_loader import get_message
+from utils.discord_helpers import build_submission_embed, forward_submission_to_mod_channel
+from utils.error_handlers import SafeModal, SafeView, send_ephemeral
+from utils.security_helpers import form_cooldown, sanitize_submission_text
 
-
-async def _resolve_sendable_channel(
-    guild: discord.Guild,
-    channel_id: Optional[int],
-) -> Optional[discord.TextChannel | discord.Thread]:
-    if not channel_id:
-        return None
-    channel = guild.get_channel_or_thread(channel_id)
-    if channel is None:
-        try:
-            channel = await guild.fetch_channel(channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return None
-    if isinstance(channel, (discord.TextChannel, discord.Thread)):
-        return channel
-    return None
+COOLDOWN_SCOPE = "form:report"
 
 
 def build_report_panel_embed() -> discord.Embed:
@@ -32,7 +19,7 @@ def build_report_panel_embed() -> discord.Embed:
     )
 
 
-class ReportModal(discord.ui.Modal):
+class ReportModal(SafeModal):
     def __init__(self) -> None:
         super().__init__(title=get_message("report", "modal_title"))
         self.subject = discord.ui.TextInput(
@@ -46,74 +33,35 @@ class ReportModal(discord.ui.Modal):
             style=discord.TextStyle.paragraph,
             placeholder=get_message("report", "details_placeholder"),
             required=True,
-            max_length=1500,
+            max_length=1000,
         )
         self.add_item(self.subject)
         self.add_item(self.details)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                get_message("common", "guild_only_error"),
-                ephemeral=True,
-            )
-            return
-
-        cfg = get_guild_config(interaction.guild.id)
-        report_channel_id = (
-            cfg.get("report_mod_channel_id") or cfg.get("absence_mod_channel_id")
-        )
-        report_channel = await _resolve_sendable_channel(interaction.guild, report_channel_id)
-
-        if report_channel is None:
-            await interaction.response.send_message(
-                get_message("common", "mod_channel_unconfigured"),
-                ephemeral=True,
-            )
-            return
-
         user = interaction.user
-        embed = discord.Embed(
+        subject_text = sanitize_submission_text(self.subject.value, max_length=100, fallback="未入力")
+        details_text = sanitize_submission_text(self.details.value, max_length=1000, fallback="未入力")
+        embed = build_submission_embed(
             title=get_message("report", "mod_embed_title"),
             color=discord.Color.red(),
-            timestamp=discord.utils.utcnow(),
+            user=user,
+            fields=[
+                (get_message("report", "mod_field_reporter"), f"{user.mention} (`{user.id}`)"),
+                (get_message("report", "mod_field_subject"), subject_text),
+                (get_message("report", "mod_field_details"), details_text),
+            ],
         )
-        embed.set_author(
-            name=f"{user.display_name} ({user.name})",
-            icon_url=user.display_avatar.url,
-        )
-        embed.add_field(
-            name=get_message("report", "mod_field_reporter"),
-            value=f"{user.mention} (`{user.id}`)",
-            inline=False,
-        )
-        embed.add_field(
-            name=get_message("report", "mod_field_subject"),
-            value=self.subject.value,
-            inline=False,
-        )
-        embed.add_field(
-            name=get_message("report", "mod_field_details"),
-            value=self.details.value,
-            inline=False,
-        )
-
-        try:
-            await report_channel.send(embed=embed)
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                get_message("common", "mod_channel_forbidden"),
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.send_message(
-            get_message("report", "submit_success"),
-            ephemeral=True,
+        await forward_submission_to_mod_channel(
+            interaction=interaction,
+            mod_channel_keys=("report_mod_channel_id", "absence_mod_channel_id"),
+            embed=embed,
+            success_message=get_message("report", "submit_success"),
+            cooldown_scope=COOLDOWN_SCOPE,
         )
 
 
-class ReportButtonView(discord.ui.View):
+class ReportButtonView(SafeView):
     """権限チェックなし。ボタンが見えるメンバーなら誰でも入力フォームを開ける。"""
 
     def __init__(self) -> None:
@@ -133,6 +81,18 @@ class ReportButtonView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
+        if interaction.guild is not None:
+            remaining = form_cooldown.check_remaining(
+                COOLDOWN_SCOPE,
+                interaction.guild.id,
+                interaction.user.id,
+            )
+            if remaining > 0:
+                await send_ephemeral(
+                    interaction,
+                    get_message("common", "cooldown_error", seconds=math.ceil(remaining)),
+                )
+                return
         await interaction.response.send_modal(ReportModal())
 
 
@@ -141,7 +101,6 @@ class ReportCog(commands.Cog):
         self.bot = bot
 
     async def cog_load(self) -> None:
-        # Bot再起動後も既存ボタンがそのまま動作するよう永続ビューを登録
         self.bot.add_view(ReportButtonView())
 
 

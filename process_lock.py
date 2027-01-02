@@ -1,63 +1,82 @@
 import os
-import sys
 from pathlib import Path
-from typing import IO, Optional
+from typing import Optional
 
-if sys.platform == "win32":
-    import msvcrt
-else:
-    import fcntl
+from utils.bot_helpers import get_bot_env
 
-LOCK_FILE_PATH = Path(__file__).parent / ".bot.lock"
+_DEFAULT_LOCK_FILE_PATH = Path(__file__).parent / ".bot.lock"
+LOCK_FILE_PATH = _DEFAULT_LOCK_FILE_PATH
+
+
+def get_lock_file_path() -> Path:
+    """BOT_ENV に応じたロックファイルのパスを返す（test 時は .bot.test.lock）。"""
+    if LOCK_FILE_PATH != _DEFAULT_LOCK_FILE_PATH:
+        return LOCK_FILE_PATH
+    if get_bot_env() == "test":
+        return LOCK_FILE_PATH.with_name(".bot.test.lock")
+    return LOCK_FILE_PATH
 
 
 class SingleInstanceError(RuntimeError):
-    """同一ディレクトリ内での多重起動を検知した際に送出する例外。"""
+    """同一ディレクトリでBotプロセスが既に起動中であることを示す例外。"""
 
 
 class SingleInstanceLock:
-    """OSレベルのファイルロックで同一マシン内の多重起動を防ぐ。"""
+    """OSレベルのファイルロックでBotの多重起動を防止する（Windows / Linux 両対応）。"""
 
-    def __init__(self, lock_path: Path = LOCK_FILE_PATH) -> None:
-        self.lock_path = lock_path
-        self._file: Optional[IO[str]] = None
+    def __init__(self, lock_path: Optional[Path] = None) -> None:
+        self.lock_path = lock_path if lock_path is not None else get_lock_file_path()
+        self._fp = None
 
     def acquire(self) -> None:
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        fp = self.lock_path.open("a+", encoding="utf-8")
+        fp = open(self.lock_path, "a+", encoding="utf-8")
         try:
             fp.seek(0)
-            if sys.platform == "win32":
+            if os.name == "nt":
+                import msvcrt
+
+                # 0バイトファイルでも確実にロックできるよう1バイト確保してロック
+                if fp.seek(0, os.SEEK_END) == 0:
+                    fp.write(" ")
+                    fp.flush()
+                fp.seek(0)
                 msvcrt.locking(fp.fileno(), msvcrt.LK_NBLCK, 1)
             else:
+                import fcntl
+
                 fcntl.flock(fp.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+            fp.seek(0)
+            fp.truncate()
+            fp.write(f"{os.getpid()}\n")
+            fp.flush()
+            self._fp = fp
         except OSError as exc:
             fp.close()
             raise SingleInstanceError(
-                f"Botはすでに起動中です（ロックファイル: {self.lock_path}）。"
-                "二重応答や設定破損を防ぐため起動を中止します。"
+                f"別のBotプロセスが既に起動中です（ロックファイル: {self.lock_path}）。"
+                "二重起動を防ぐため終了します。"
             ) from exc
 
-        fp.seek(0)
-        fp.truncate()
-        fp.write(f"{os.getpid()}\n")
-        fp.flush()
-        self._file = fp
-
     def release(self) -> None:
-        if self._file is None:
+        if self._fp is None:
             return
         try:
-            self._file.seek(0)
-            if sys.platform == "win32":
-                msvcrt.locking(self._file.fileno(), msvcrt.LK_UNLCK, 1)
+            if os.name == "nt":
+                import msvcrt
+
+                self._fp.seek(0)
+                msvcrt.locking(self._fp.fileno(), msvcrt.LK_UNLCK, 1)
             else:
-                fcntl.flock(self._file.fileno(), fcntl.LOCK_UN)
+                import fcntl
+
+                fcntl.flock(self._fp.fileno(), fcntl.LOCK_UN)
         except OSError:
             pass
         finally:
-            self._file.close()
-            self._file = None
+            self._fp.close()
+            self._fp = None
 
     def __enter__(self) -> "SingleInstanceLock":
         self.acquire()

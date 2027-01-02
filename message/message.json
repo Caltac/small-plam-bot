@@ -64,10 +64,18 @@
       "・埋め込みリンク"
     ]
   },
-  "common": {
+ "common": {
     "guild_only_error": "サーバー内から送信してください。",
     "mod_channel_unconfigured": "転送先チャンネルが未設定、またはアクセスできません。管理者に `/setting` での設定を確認してもらってください。",
     "mod_channel_forbidden": "転送先チャンネルへの送信権限が不足しています。管理者にBotのチャンネル権限を確認してもらってください。",
-    "admin_only_error": "このコマンドはサーバーの「管理者」権限を持つメンバーのみ実行できます。"
+    "admin_only_error": "この操作はサーバーの「管理者」権限を持つメンバーのみ実行できます。",
+    "setting_permission_error": "この設定パネルはサーバーの「管理者」、または `/setting` で許可されたロール・ユーザーのみ操作できます。",
+    "owner_only_error": "このコマンドはBotオーナーのみ実行できます。",
+    "permission_denied_error": "この操作を実行する権限がありません。",
+    "discord_forbidden_error": "Botの権限が不足しているため処理できませんでした。管理者にチャンネル権限を確認してもらってください。",
+    "discord_not_found_error": "対象のメッセージまたは操作の有効期限が切れています。コマンドを再実行してください。",
+    "discord_http_error": "Discordとの通信エラーが発生しました（ステータス: {status}）。時間をおいて再試行してください。",
+    "unexpected_error": "予期しないエラーが発生しました。時間をおいて再試行するか、管理者にログを確認してもらってください。",
+    "cooldown_error": "短時間に連続して操作されています。あと {seconds} 秒ほど待ってから再度お試しください。"
   }
 }

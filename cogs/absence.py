@@ -1,27 +1,14 @@
-from typing import Optional
+import math
 
 import discord
 from discord.ext import commands
 
-from guild_config import get_guild_config
 from message.message_loader import get_message
+from utils.discord_helpers import build_submission_embed, forward_submission_to_mod_channel
+from utils.error_handlers import SafeModal, SafeView, send_ephemeral
+from utils.security_helpers import form_cooldown, sanitize_submission_text
 
-
-async def _resolve_sendable_channel(
-    guild: discord.Guild,
-    channel_id: Optional[int],
-) -> Optional[discord.TextChannel | discord.Thread]:
-    if not channel_id:
-        return None
-    channel = guild.get_channel_or_thread(channel_id)
-    if channel is None:
-        try:
-            channel = await guild.fetch_channel(channel_id)
-        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return None
-    if isinstance(channel, (discord.TextChannel, discord.Thread)):
-        return channel
-    return None
+COOLDOWN_SCOPE = "form:absence"
 
 
 def build_absence_panel_embed() -> discord.Embed:
@@ -32,7 +19,7 @@ def build_absence_panel_embed() -> discord.Embed:
     )
 
 
-class AbsenceModal(discord.ui.Modal):
+class AbsenceModal(SafeModal):
     def __init__(self) -> None:
         super().__init__(title=get_message("absence", "modal_title"))
         self.period = discord.ui.TextInput(
@@ -52,66 +39,33 @@ class AbsenceModal(discord.ui.Modal):
         self.add_item(self.notes)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        if interaction.guild is None:
-            await interaction.response.send_message(
-                get_message("common", "guild_only_error"),
-                ephemeral=True,
-            )
-            return
-
-        cfg = get_guild_config(interaction.guild.id)
-        mod_channel_id = cfg.get("absence_mod_channel_id")
-        mod_channel = await _resolve_sendable_channel(interaction.guild, mod_channel_id)
-
-        if mod_channel is None:
-            await interaction.response.send_message(
-                get_message("common", "mod_channel_unconfigured"),
-                ephemeral=True,
-            )
-            return
-
         user = interaction.user
-        embed = discord.Embed(
+        period_text = sanitize_submission_text(self.period.value, max_length=100, fallback="未入力")
+        notes_text = sanitize_submission_text(
+            self.notes.value,
+            max_length=1000,
+            fallback=get_message("absence", "notes_empty_fallback"),
+        )
+        embed = build_submission_embed(
             title=get_message("absence", "mod_embed_title"),
             color=discord.Color.green(),
-            timestamp=discord.utils.utcnow(),
+            user=user,
+            fields=[
+                (get_message("absence", "mod_field_submitter"), f"{user.mention} (`{user.id}`)"),
+                (get_message("absence", "mod_field_period"), period_text),
+                (get_message("absence", "mod_field_notes"), notes_text),
+            ],
         )
-        embed.set_author(
-            name=f"{user.display_name} ({user.name})",
-            icon_url=user.display_avatar.url,
-        )
-        embed.add_field(
-            name=get_message("absence", "mod_field_submitter"),
-            value=f"{user.mention} (`{user.id}`)",
-            inline=False,
-        )
-        embed.add_field(
-            name=get_message("absence", "mod_field_period"),
-            value=self.period.value,
-            inline=False,
-        )
-        embed.add_field(
-            name=get_message("absence", "mod_field_notes"),
-            value=self.notes.value.strip() or get_message("absence", "notes_empty_fallback"),
-            inline=False,
-        )
-
-        try:
-            await mod_channel.send(embed=embed)
-        except discord.Forbidden:
-            await interaction.response.send_message(
-                get_message("common", "mod_channel_forbidden"),
-                ephemeral=True,
-            )
-            return
-
-        await interaction.response.send_message(
-            get_message("absence", "submit_success"),
-            ephemeral=True,
+        await forward_submission_to_mod_channel(
+            interaction=interaction,
+            mod_channel_keys=("absence_mod_channel_id",),
+            embed=embed,
+            success_message=get_message("absence", "submit_success"),
+            cooldown_scope=COOLDOWN_SCOPE,
         )
 
 
-class AbsenceButtonView(discord.ui.View):
+class AbsenceButtonView(SafeView):
     """権限チェックなし。ボタンが見えるメンバーなら誰でも入力フォームを開ける。"""
 
     def __init__(self) -> None:
@@ -131,6 +85,18 @@ class AbsenceButtonView(discord.ui.View):
         interaction: discord.Interaction,
         button: discord.ui.Button,
     ) -> None:
+        if interaction.guild is not None:
+            remaining = form_cooldown.check_remaining(
+                COOLDOWN_SCOPE,
+                interaction.guild.id,
+                interaction.user.id,
+            )
+            if remaining > 0:
+                await send_ephemeral(
+                    interaction,
+                    get_message("common", "cooldown_error", seconds=math.ceil(remaining)),
+                )
+                return
         await interaction.response.send_modal(AbsenceModal())
 
 
@@ -139,7 +105,6 @@ class AbsenceCog(commands.Cog):
         self.bot = bot
 
     async def cog_load(self) -> None:
-        # Bot再起動後も既存ボタンがそのまま動作するよう永続ビューを登録
         self.bot.add_view(AbsenceButtonView())
 
 

@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock, PropertyMock, patch
 
 # tests/ 配下に置いてもプロジェクト直下に置いても import できるようにパスを調整
 _HERE = Path(__file__).resolve().parent
@@ -20,11 +20,17 @@ import main as bot_main
 import process_lock
 from cogs import absence, reload as reload_cog, report, setting
 from message import message_loader
+from utils import bot_helpers, discord_helpers, error_handlers, security_helpers
 
 
 def _make_forbidden(message: str = "Missing Permissions") -> discord.Forbidden:
     response = SimpleNamespace(status=403, reason="Forbidden")
     return discord.Forbidden(response, message)
+
+
+def _make_not_found(message: str = "Unknown Resource") -> discord.NotFound:
+    response = SimpleNamespace(status=404, reason="Not Found")
+    return discord.NotFound(response, message)
 
 
 def _make_permissions(
@@ -88,32 +94,56 @@ def _make_forum_channel(
     return ch
 
 
-def _make_guild(guild_id: int = 1000, channels: dict[int, MagicMock] | None = None) -> MagicMock:
+def _make_role(role_id: int, name: str = "運営") -> MagicMock:
+    role = MagicMock(spec=discord.Role)
+    role.id = role_id
+    role.name = name
+    role.mention = f"<@&{role_id}>"
+    return role
+
+
+def _make_guild(
+    guild_id: int = 1000,
+    channels: dict[int, MagicMock] | None = None,
+    roles: dict[int, MagicMock] | None = None,
+    owner_id: int | None = None,
+) -> MagicMock:
     channels = channels or {}
+    roles = roles or {}
     guild = MagicMock(spec=discord.Guild)
     guild.id = guild_id
     guild.name = "Test Guild"
+    guild.owner_id = owner_id
     guild.me = MagicMock(spec=discord.Member)
     guild.get_channel.side_effect = lambda cid: channels.get(cid)
     guild.get_channel_or_thread.side_effect = lambda cid: channels.get(cid)
+    guild.get_role.side_effect = lambda rid: roles.get(rid)
 
     async def _fetch_channel(cid: int):
         if cid in channels:
             return channels[cid]
-        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Channel")
+        raise _make_not_found("Unknown Channel")
 
     guild.fetch_channel = AsyncMock(side_effect=_fetch_channel)
     return guild
 
 
-def _make_member(*, user_id: int = 42, is_admin: bool = False) -> MagicMock:
+def _make_member(
+    *,
+    user_id: int = 42,
+    is_admin: bool = False,
+    role_ids: list[int] | None = None,
+    bot: bool = False,
+) -> MagicMock:
     member = MagicMock(spec=discord.Member)
     member.id = user_id
     member.name = f"user{user_id}"
     member.display_name = f"表示名{user_id}"
     member.mention = f"<@{user_id}>"
+    member.bot = bot
     member.display_avatar = SimpleNamespace(url="https://example.com/avatar.png")
     member.guild_permissions = SimpleNamespace(administrator=is_admin)
+    member.roles = [_make_role(rid) for rid in (role_ids or [])]
     return member
 
 
@@ -123,6 +153,7 @@ def _make_interaction(
     user: MagicMock,
 ) -> MagicMock:
     interaction = MagicMock(spec=discord.Interaction)
+    interaction.id = 1234567890
     interaction.guild = guild
     interaction.user = user
     interaction.response = MagicMock()
@@ -158,6 +189,8 @@ class TestGuildConfig(unittest.TestCase):
             111,
             absence_button_channel_id=1001,
             absence_mod_channel_id=1002,
+            setting_allowed_role_ids=[3001, 3001, 3002],
+            setting_allowed_user_ids=[4001],
             unknown_key=9999,
         )
         guild_config.update_guild_config(
@@ -170,16 +203,28 @@ class TestGuildConfig(unittest.TestCase):
 
         self.assertEqual(cfg1["absence_button_channel_id"], 1001)
         self.assertEqual(cfg1["absence_mod_channel_id"], 1002)
+        self.assertEqual(cfg1["setting_allowed_role_ids"], [3001, 3002])
+        self.assertEqual(cfg1["setting_allowed_user_ids"], [4001])
         self.assertNotIn("unknown_key", cfg1)
         self.assertIsNone(cfg1["report_button_channel_id"])
 
         self.assertEqual(cfg2["report_button_channel_id"], 2001)
+        self.assertEqual(cfg2["setting_allowed_role_ids"], [])
+        self.assertEqual(cfg2["setting_allowed_user_ids"], [])
         self.assertIsNone(cfg2["absence_button_channel_id"])
 
-    def test_corrupted_json_falls_back_safely(self) -> None:
+        # アトミック保存後に一時ファイルが残らないことを確認
+        self.assertEqual(list(Path(self.tmp_dir.name).glob("*.tmp")), [])
+
+    def test_corrupted_json_falls_back_safely_and_creates_backup(self) -> None:
         self.config_file.write_text("{broken json", encoding="utf-8")
-        cfg = guild_config.get_guild_config(111)
+        with self.assertLogs("bot.config", level="WARNING"):
+            cfg = guild_config.get_guild_config(111)
         self.assertEqual(cfg, guild_config.DEFAULT_GUILD_CONFIG)
+
+        bak_file = Path(self.tmp_dir.name) / "guild_config.json.bak"
+        self.assertTrue(bak_file.exists())
+        self.assertEqual(bak_file.read_text(encoding="utf-8"), "{broken json")
 
     def test_reset_only_clears_target_guild(self) -> None:
         guild_config.update_guild_config(111, absence_mod_channel_id=1002)
@@ -189,6 +234,18 @@ class TestGuildConfig(unittest.TestCase):
         self.assertEqual(reset_result, guild_config.DEFAULT_GUILD_CONFIG)
         self.assertIsNone(guild_config.get_guild_config(111)["absence_mod_channel_id"])
         self.assertEqual(guild_config.get_guild_config(222)["absence_mod_channel_id"], 2002)
+
+    def test_reset_setting_permissions_preserves_channel_config(self) -> None:
+        guild_config.update_guild_config(
+            111,
+            absence_mod_channel_id=1002,
+            setting_allowed_role_ids=[3001],
+            setting_allowed_user_ids=[4001],
+        )
+        after = guild_config.reset_setting_permissions(111)
+        self.assertEqual(after["absence_mod_channel_id"], 1002)
+        self.assertEqual(after["setting_allowed_role_ids"], [])
+        self.assertEqual(after["setting_allowed_user_ids"], [])
 
 
 class TestMessageLoader(unittest.TestCase):
@@ -237,7 +294,6 @@ class TestMessageLoader(unittest.TestCase):
             message_loader.get_message("absence", "panel_description"),
             "1行目の案内\n2行目の案内",
         )
-        # 未指定キーはデフォルトへフォールバック
         self.assertEqual(
             message_loader.get_message("absence", "button_label"),
             "申請フォームを開く",
@@ -245,23 +301,75 @@ class TestMessageLoader(unittest.TestCase):
 
     def test_corrupted_json_and_broken_placeholder_fall_back_safely(self) -> None:
         self.messages_file.write_text("{broken", encoding="utf-8")
-        self.assertEqual(
-            message_loader.get_message("report", "panel_title"),
-            "通報・トラブル報告窓口",
-        )
+        with self.assertLogs("bot.messages", level="WARNING"):
+            self.assertEqual(
+                message_loader.get_message("report", "panel_title"),
+                "通報・トラブル報告窓口",
+            )
 
         message_loader.reset_message_cache()
         self.messages_file.write_text(
             json.dumps({"setting": {"panel_title": "{unknown_key} パネル"}}, ensure_ascii=False),
             encoding="utf-8",
         )
-        self.assertEqual(
-            message_loader.get_message("setting", "panel_title", guild_name="Aspiration"),
-            "⚙️ Aspiration のBot設定パネル（管理者専用）",
-        )
+        with self.assertLogs("bot.messages", level="WARNING"):
+            self.assertEqual(
+                message_loader.get_message("setting", "panel_title", guild_name="Aspiration"),
+                "⚙️ Aspiration のBot設定パネル（管理者専用）",
+            )
 
 
-class TestMainUtilitiesAndSecurity(unittest.IsolatedAsyncioTestCase):
+class TestUtilsHelpersAndSecurity(unittest.IsolatedAsyncioTestCase):
+    def test_bot_env_resolution_defaults_to_prod_and_rejects_invalid(self) -> None:
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(bot_helpers.get_bot_env(), "prod")
+
+        with patch.dict(os.environ, {"BOT_ENV": "prod"}, clear=True):
+            self.assertEqual(bot_helpers.get_bot_env(), "prod")
+
+        with patch.dict(os.environ, {"BOT_ENV": "TEST"}, clear=True):
+            self.assertEqual(bot_helpers.get_bot_env(), "test")
+
+        with patch.dict(os.environ, {"BOT_ENV": "staging"}, clear=True):
+            with self.assertRaises(ValueError):
+                bot_helpers.get_bot_env()
+
+    def test_get_bot_token_and_dev_guild_switch_by_bot_env(self) -> None:
+        env_vars = {
+            "DISCORD_TOKEN": "prod-token",
+            "DEV_GUILD_ID": "111111111",
+            "TEST_DISCORD_TOKEN": "test-token",
+            "TEST_DEV_GUILD_ID": "222222222",
+        }
+
+        with patch.dict(os.environ, {**env_vars, "BOT_ENV": "prod"}, clear=True):
+            self.assertEqual(bot_helpers.get_bot_token(), "prod-token")
+            prod_guild = bot_helpers.get_dev_guild()
+            self.assertIsNotNone(prod_guild)
+            assert prod_guild is not None
+            self.assertEqual(prod_guild.id, 111111111)
+
+        with patch.dict(os.environ, {**env_vars, "BOT_ENV": "test"}, clear=True):
+            self.assertEqual(bot_helpers.get_bot_token(), "test-token")
+            test_guild = bot_helpers.get_dev_guild()
+            self.assertIsNotNone(test_guild)
+            assert test_guild is not None
+            self.assertEqual(test_guild.id, 222222222)
+
+        with patch.dict(os.environ, {"BOT_ENV": "test", "DISCORD_TOKEN": "prod-only"}, clear=True):
+            with self.assertRaises(RuntimeError) as ctx:
+                bot_helpers.get_bot_token()
+            self.assertIn("TEST_DISCORD_TOKEN", str(ctx.exception))
+
+    def test_config_and_lock_paths_switch_by_bot_env(self) -> None:
+        with patch.dict(os.environ, {"BOT_ENV": "prod"}, clear=True):
+            self.assertEqual(guild_config.get_active_config_path().name, "guild_config.json")
+            self.assertEqual(process_lock.get_lock_file_path().name, ".bot.lock")
+
+        with patch.dict(os.environ, {"BOT_ENV": "test"}, clear=True):
+            self.assertEqual(guild_config.get_active_config_path().name, "guild_config.test.json")
+            self.assertEqual(process_lock.get_lock_file_path().name, ".bot.test.lock")
+
     def test_discover_extensions_ignores_underscore_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cogs_dir = Path(tmp)
@@ -272,10 +380,29 @@ class TestMainUtilitiesAndSecurity(unittest.IsolatedAsyncioTestCase):
             (cogs_dir / "absence.py").write_text("", encoding="utf-8")
             (cogs_dir / "report.py").write_text("", encoding="utf-8")
 
-            with patch.object(bot_main, "COGS_DIR", cogs_dir):
-                exts = bot_main.discover_extensions()
+            with patch.object(bot_helpers, "COGS_DIR", cogs_dir):
+                exts = bot_helpers.discover_extensions()
 
         self.assertEqual(exts, ["cogs.absence", "cogs.reload", "cogs.report", "cogs.setting"])
+
+    def test_get_dev_guild_parses_numeric_env_only(self) -> None:
+        with patch.dict(os.environ, {"BOT_ENV": "prod", "DEV_GUILD_ID": "123456789"}, clear=True):
+            guild_obj = bot_helpers.get_dev_guild()
+            self.assertIsNotNone(guild_obj)
+            assert guild_obj is not None
+            self.assertEqual(guild_obj.id, 123456789)
+
+        with patch.dict(os.environ, {"BOT_ENV": "prod", "DEV_GUILD_ID": "invalid"}, clear=True):
+            self.assertIsNone(bot_helpers.get_dev_guild())
+
+    async def test_resolve_sendable_channel_filters_non_text_channels(self) -> None:
+        text_ch = _make_text_channel(101)
+        forum_ch = _make_forum_channel(201)
+        guild = _make_guild(1000, {101: text_ch, 201: forum_ch})
+
+        self.assertIs(await discord_helpers.resolve_sendable_channel(guild, 101), text_ch)
+        self.assertIsNone(await discord_helpers.resolve_sendable_channel(guild, 201))
+        self.assertIsNone(await discord_helpers.resolve_sendable_channel(guild, 999))
 
     def test_main_raises_when_token_missing(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
@@ -302,13 +429,19 @@ class TestMainUtilitiesAndSecurity(unittest.IsolatedAsyncioTestCase):
         bot = MagicMock()
         bot.add_cog = AsyncMock()
 
-        with patch.dict(os.environ, {"DEV_GUILD_ID": "999999"}, clear=False):
+        with patch.dict(os.environ, {"BOT_ENV": "prod", "DEV_GUILD_ID": "999999"}, clear=True):
             await reload_cog.setup(bot)
         _, kwargs = bot.add_cog.call_args
         self.assertEqual(kwargs["guild"].id, 999999)
 
         bot.add_cog.reset_mock()
-        with patch.dict(os.environ, {"DEV_GUILD_ID": ""}, clear=False):
+        with patch.dict(os.environ, {"BOT_ENV": "test", "TEST_DEV_GUILD_ID": "888888"}, clear=True):
+            await reload_cog.setup(bot)
+        _, kwargs_test = bot.add_cog.call_args
+        self.assertEqual(kwargs_test["guild"].id, 888888)
+
+        bot.add_cog.reset_mock()
+        with patch.dict(os.environ, {"BOT_ENV": "prod", "DEV_GUILD_ID": ""}, clear=True):
             await reload_cog.setup(bot)
         _, kwargs2 = bot.add_cog.call_args
         self.assertNotIn("guild", kwargs2)
@@ -327,13 +460,39 @@ class TestMainUtilitiesAndSecurity(unittest.IsolatedAsyncioTestCase):
             finally:
                 lock1.release()
 
-            # 解放後はコンテキストマネージャで再取得でき、保持中は別ロックを拒否する
             with lock2:
                 with self.assertRaises(process_lock.SingleInstanceError):
                     lock3.acquire()
 
-            # Windowsの強制ファイルロックを避けるため、解放後にPID書き込み内容を確認
             self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), str(os.getpid()))
+
+    def test_sanitize_submission_text_compresses_newlines_strips_bidi_and_caps_length(self) -> None:
+        raw = "行1\r\n\r\n\r\n\r\n行2\u202e逆転\x00"
+        self.assertEqual(security_helpers.sanitize_submission_text(raw), "行1\n\n行2逆転")
+
+        long_text = "あ" * 1500
+        sanitized = security_helpers.sanitize_submission_text(long_text, max_length=1000)
+        self.assertEqual(len(sanitized), 1000)
+        self.assertTrue(sanitized.endswith("…"))
+
+        capped = security_helpers.sanitize_submission_text("a" * 2000, max_length=2000)
+        self.assertEqual(len(capped), 1024)
+
+    def test_cooldown_tracker_enforces_and_expires(self) -> None:
+        now = [100.0]
+        tracker = security_helpers.CooldownTracker(30.0, clock=lambda: now[0])
+
+        self.assertEqual(tracker.check_remaining("form:absence", 1000, 1), 0.0)
+        tracker.record("form:absence", 1000, 1)
+        self.assertEqual(tracker.check_remaining("form:absence", 1000, 1), 30.0)
+        self.assertEqual(tracker.check_remaining("form:report", 1000, 1), 0.0)
+        self.assertEqual(tracker.check_remaining("form:absence", 1000, 2), 0.0)
+
+        now[0] = 112.5
+        self.assertEqual(tracker.check_remaining("form:absence", 1000, 1), 17.5)
+
+        now[0] = 130.0
+        self.assertEqual(tracker.check_remaining("form:absence", 1000, 1), 0.0)
 
 
 class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
@@ -346,8 +505,10 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         self.cfg_patcher.start()
         self.msg_patcher.start()
         message_loader.reset_message_cache()
+        security_helpers.deploy_cooldown.clear()
 
     def tearDown(self) -> None:
+        security_helpers.deploy_cooldown.clear()
         message_loader.reset_message_cache()
         self.msg_patcher.stop()
         self.cfg_patcher.stop()
@@ -400,6 +561,95 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         _, kwargs = member_interaction.response.send_message.call_args
         self.assertTrue(kwargs.get("ephemeral"))
 
+    async def test_setting_access_allows_delegated_role_and_user_but_blocks_permission_page(self) -> None:
+        role = _make_role(5001, "副リーダー")
+        guild = _make_guild(1000, roles={5001: role}, owner_id=1)
+        guild_config.update_guild_config(
+            1000,
+            setting_allowed_role_ids=[5001],
+            setting_allowed_user_ids=[6001],
+        )
+
+        owner_member = _make_member(user_id=1, is_admin=False)
+        role_member = _make_member(user_id=2, is_admin=False, role_ids=[5001])
+        allowed_user = _make_member(user_id=6001, is_admin=False)
+        regular_member = _make_member(user_id=9999, is_admin=False)
+
+        self.assertTrue(
+            await setting.check_setting_access(_make_interaction(guild=guild, user=owner_member))
+        )
+        self.assertTrue(
+            await setting.check_setting_access(_make_interaction(guild=guild, user=role_member))
+        )
+        self.assertTrue(
+            await setting.check_setting_access(_make_interaction(guild=guild, user=allowed_user))
+        )
+        with self.assertRaises(setting.SettingPermissionError):
+            await setting.check_setting_access(_make_interaction(guild=guild, user=regular_member))
+
+        channel_view = setting.SettingPanelView(guild)
+        role_inter = _make_interaction(guild=guild, user=role_member)
+        self.assertTrue(await channel_view.interaction_check(role_inter))
+
+        perm_view = setting.PermissionSettingView(guild)
+        self.assertTrue(
+            await perm_view.interaction_check(_make_interaction(guild=guild, user=owner_member))
+        )
+        self.assertFalse(await perm_view.interaction_check(role_inter))
+        role_inter.response.send_message.assert_awaited_once()
+        self.assertTrue(role_inter.response.send_message.call_args.kwargs.get("ephemeral"))
+
+    async def test_permission_select_views_save_roles_and_filter_bots(self) -> None:
+        role1 = _make_role(5001, "運営")
+        guild = _make_guild(1000, roles={5001: role1})
+        admin_user = _make_member(user_id=10, is_admin=True)
+
+        role_select = setting._AllowedRolesSelect(guild=guild, row=0)
+        inter_role = _make_interaction(guild=guild, user=admin_user)
+        with patch.object(
+            setting._AllowedRolesSelect,
+            "values",
+            new_callable=PropertyMock,
+            return_value=[role1],
+        ), self.assertLogs("bot.setting", level="INFO") as role_logs:
+            await role_select.callback(inter_role)
+        self.assertEqual(guild_config.get_guild_config(1000)["setting_allowed_role_ids"], [5001])
+        self.assertTrue(any("[AUDIT]" in line for line in role_logs.output))
+        inter_role.response.edit_message.assert_awaited_once()
+
+        human = _make_member(user_id=6001, bot=False)
+        bot_acc = _make_member(user_id=6002, bot=True)
+        user_select = setting._AllowedUsersSelect(guild=guild, row=1)
+        inter_user = _make_interaction(guild=guild, user=admin_user)
+        with patch.object(
+            setting._AllowedUsersSelect,
+            "values",
+            new_callable=PropertyMock,
+            return_value=[human, bot_acc],
+        ), self.assertLogs("bot.setting", level="INFO") as user_logs:
+            await user_select.callback(inter_user)
+        self.assertEqual(guild_config.get_guild_config(1000)["setting_allowed_user_ids"], [6001])
+        self.assertTrue(any("[AUDIT]" in line for line in user_logs.output))
+        inter_user.response.edit_message.assert_awaited_once()
+
+    async def test_setting_deploy_button_enforces_cooldown(self) -> None:
+        ch = _make_text_channel(101)
+        guild = _make_guild(1000, {101: ch})
+        guild_config.update_guild_config(1000, absence_button_channel_id=101)
+        admin = _make_member(user_id=10, is_admin=True)
+        view = setting.SettingPanelView(guild)
+
+        inter1 = _make_interaction(guild=guild, user=admin)
+        with self.assertLogs("bot.setting", level="INFO"):
+            await view._handle_deploy(inter1, ("absence",))
+        ch.send.assert_awaited_once()
+
+        inter2 = _make_interaction(guild=guild, user=admin)
+        await view._handle_deploy(inter2, ("absence",))
+        self.assertEqual(ch.send.await_count, 1)
+        inter2.response.send_message.assert_awaited_once()
+        self.assertIn("連続して操作", inter2.response.send_message.call_args.args[0])
+
     async def test_deploy_panel_fails_when_channel_not_configured(self) -> None:
         guild = _make_guild(1000)
         ok, msg = await setting._deploy_panel(guild, "absence")
@@ -425,7 +675,6 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         new_ch = _make_text_channel(102)
         guild = _make_guild(1000, {101: old_ch, 102: new_ch})
 
-        # 初回設置
         guild_config.update_guild_config(1000, absence_button_channel_id=101)
         ok1, _ = await setting._deploy_panel(guild, "absence")
         self.assertTrue(ok1)
@@ -434,7 +683,6 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg1["absence_panel_channel_id"], 101)
         self.assertEqual(cfg1["absence_panel_message_id"], 1011)
 
-        # 別チャンネルへ引っ越し再設置
         guild_config.update_guild_config(1000, absence_button_channel_id=102)
         ok2, _ = await setting._deploy_panel(guild, "absence")
         self.assertTrue(ok2)
@@ -495,11 +743,13 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         guild.owner = owner
         guild.owner_id = 777
 
-        await cog.on_guild_join(guild)
+        with self.assertLogs("bot.setting", level="INFO"):
+            await cog.on_guild_join(guild)
         owner.send.assert_awaited_once()
 
         owner.send = AsyncMock(side_effect=_make_forbidden("Cannot send messages to this user"))
-        await cog.on_guild_join(guild)
+        with self.assertLogs("bot.setting", level="WARNING"):
+            await cog.on_guild_join(guild)
         owner.send.assert_awaited_once()
 
 
@@ -513,8 +763,10 @@ class TestAbsenceAndReportForms(unittest.IsolatedAsyncioTestCase):
         self.cfg_patcher.start()
         self.msg_patcher.start()
         message_loader.reset_message_cache()
+        security_helpers.form_cooldown.clear()
 
     def tearDown(self) -> None:
+        security_helpers.form_cooldown.clear()
         message_loader.reset_message_cache()
         self.msg_patcher.stop()
         self.cfg_patcher.stop()
@@ -564,6 +816,11 @@ class TestAbsenceAndReportForms(unittest.IsolatedAsyncioTestCase):
 
         mod_ch.send.assert_awaited_once()
         sent_embed = mod_ch.send.call_args.kwargs["embed"]
+        allowed_mentions = mod_ch.send.call_args.kwargs["allowed_mentions"]
+        self.assertFalse(allowed_mentions.everyone)
+        self.assertFalse(allowed_mentions.users)
+        self.assertFalse(allowed_mentions.roles)
+
         fields = {f.name: f.value for f in sent_embed.fields}
         self.assertIn("<@55>", fields["提出者"])
         self.assertEqual(fields["共闘枠期間"], "1/10〜1/15")
@@ -578,19 +835,21 @@ class TestAbsenceAndReportForms(unittest.IsolatedAsyncioTestCase):
         modal.period._value = "未定"
         modal.notes._value = ""
 
-        # 未設定
-        inter1 = _make_interaction(guild=guild, user=_make_member(is_admin=False))
+        inter1 = _make_interaction(guild=guild, user=_make_member(user_id=88, is_admin=False))
         await modal.on_submit(inter1)
         self.assertIn("未設定", inter1.response.send_message.call_args.args[0])
         self.assertTrue(inter1.response.send_message.call_args.kwargs.get("ephemeral"))
+        self.assertEqual(
+            security_helpers.form_cooldown.check_remaining(absence.COOLDOWN_SCOPE, 1000, 88),
+            0.0,
+        )
 
-        # 送信権限不足（403）
         mod_ch = _make_text_channel(500)
         mod_ch.send = AsyncMock(side_effect=_make_forbidden())
         guild2 = _make_guild(1000, {500: mod_ch})
         guild_config.update_guild_config(1000, absence_mod_channel_id=500)
 
-        inter2 = _make_interaction(guild=guild2, user=_make_member(is_admin=False))
+        inter2 = _make_interaction(guild=guild2, user=_make_member(user_id=88, is_admin=False))
         await modal.on_submit(inter2)
         self.assertIn("送信権限が不足", inter2.response.send_message.call_args.args[0])
         self.assertTrue(inter2.response.send_message.call_args.kwargs.get("ephemeral"))
@@ -601,25 +860,162 @@ class TestAbsenceAndReportForms(unittest.IsolatedAsyncioTestCase):
         guild = _make_guild(1000, {500: absence_mod_ch, 600: report_mod_ch})
 
         modal = report.ReportModal()
+        self.assertEqual(modal.details.max_length, 1000)
         modal.subject._value = "テスト件名"
         modal.details._value = "詳細な報告内容"
 
-        # report_mod_channel_id 未設定 → absence_mod_channel_id へフォールバック
         guild_config.update_guild_config(1000, absence_mod_channel_id=500)
         inter1 = _make_interaction(guild=guild, user=_make_member(user_id=77, is_admin=False))
         await modal.on_submit(inter1)
         absence_mod_ch.send.assert_awaited_once()
         report_mod_ch.send.assert_not_awaited()
 
-        # report_mod_channel_id 設定あり → report_mod_channel_id 優先
         guild_config.update_guild_config(1000, report_mod_channel_id=600)
-        inter2 = _make_interaction(guild=guild, user=_make_member(user_id=77, is_admin=False))
+        inter2 = _make_interaction(guild=guild, user=_make_member(user_id=78, is_admin=False))
         await modal.on_submit(inter2)
         report_mod_ch.send.assert_awaited_once()
         sent_embed = report_mod_ch.send.call_args.kwargs["embed"]
         fields = {f.name: f.value for f in sent_embed.fields}
         self.assertEqual(fields["件名・対象"], "テスト件名")
         self.assertEqual(fields["詳しい内容"], "詳細な報告内容")
+
+    async def test_form_cooldown_blocks_rapid_resubmission_and_button_press(self) -> None:
+        mod_ch = _make_text_channel(500)
+        guild = _make_guild(1000, {500: mod_ch})
+        guild_config.update_guild_config(1000, absence_mod_channel_id=500)
+        member = _make_member(user_id=300, is_admin=False)
+
+        modal = absence.AbsenceModal()
+        modal.period._value = "1/20〜1/25"
+        modal.notes._value = "テスト"
+
+        inter1 = _make_interaction(guild=guild, user=member)
+        await modal.on_submit(inter1)
+        mod_ch.send.assert_awaited_once()
+
+        view = absence.AbsenceButtonView()
+        inter_btn = _make_interaction(guild=guild, user=member)
+        await view.open_modal.callback(inter_btn)
+        inter_btn.response.send_modal.assert_not_awaited()
+        self.assertIn("連続して操作", inter_btn.response.send_message.call_args.args[0])
+
+        inter2 = _make_interaction(guild=guild, user=member)
+        await modal.on_submit(inter2)
+        self.assertEqual(mod_ch.send.await_count, 1)
+        self.assertIn("連続して操作", inter2.response.send_message.call_args.args[0])
+
+    async def test_report_modal_sanitizes_newlines_and_caps_overlong_value(self) -> None:
+        mod_ch = _make_text_channel(600)
+        guild = _make_guild(1000, {600: mod_ch})
+        guild_config.update_guild_config(1000, report_mod_channel_id=600)
+
+        modal = report.ReportModal()
+        modal.subject._value = "件名\u202eテスト"
+        modal.details._value = ("あ\n\n\n\n" * 400)
+
+        inter = _make_interaction(guild=guild, user=_make_member(user_id=301, is_admin=False))
+        await modal.on_submit(inter)
+
+        sent_embed = mod_ch.send.call_args.kwargs["embed"]
+        fields = {f.name: f.value for f in sent_embed.fields}
+        self.assertEqual(fields["件名・対象"], "件名テスト")
+        self.assertNotIn("\n\n\n", fields["詳しい内容"])
+        self.assertLessEqual(len(fields["詳しい内容"]), 1000)
+
+
+class TestErrorHandlers(unittest.IsolatedAsyncioTestCase):
+    def setUp(self) -> None:
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.messages_file = Path(self.tmp_dir.name) / "message.json"
+        self.msg_patcher = patch.object(message_loader, "MESSAGES_PATH", self.messages_file)
+        self.msg_patcher.start()
+        message_loader.reset_message_cache()
+
+    def tearDown(self) -> None:
+        message_loader.reset_message_cache()
+        self.msg_patcher.stop()
+        self.tmp_dir.cleanup()
+
+    async def test_send_ephemeral_switches_between_send_and_followup(self) -> None:
+        guild = _make_guild(1000)
+        user = _make_member(user_id=1)
+
+        inter1 = _make_interaction(guild=guild, user=user)
+        inter1.response.is_done.return_value = False
+        self.assertTrue(await error_handlers.send_ephemeral(inter1, "初回メッセージ"))
+        inter1.response.send_message.assert_awaited_once_with("初回メッセージ", ephemeral=True)
+
+        inter2 = _make_interaction(guild=guild, user=user)
+        inter2.response.is_done.return_value = True
+        self.assertTrue(await error_handlers.send_ephemeral(inter2, "フォローアップ"))
+        inter2.followup.send.assert_awaited_once_with("フォローアップ", ephemeral=True)
+
+        inter3 = _make_interaction(guild=guild, user=user)
+        inter3.response.send_message = AsyncMock(side_effect=_make_not_found("Unknown Interaction"))
+        with self.assertLogs("bot.error", level="WARNING"):
+            self.assertFalse(await error_handlers.send_ephemeral(inter3, "失敗テスト"))
+
+    async def test_safe_edit_interaction_message_notifies_on_not_found(self) -> None:
+        guild = _make_guild(1000)
+        inter = _make_interaction(guild=guild, user=_make_member(is_admin=True))
+        inter.response.edit_message = AsyncMock(side_effect=_make_not_found("Unknown Message"))
+
+        with self.assertLogs("bot.error", level="WARNING"):
+            ok = await error_handlers.safe_edit_interaction_message(
+                inter,
+                embed=discord.Embed(title="test"),
+                view=discord.ui.View(),
+            )
+        self.assertFalse(ok)
+        inter.response.send_message.assert_awaited_once()
+        sent_text = inter.response.send_message.call_args.args[0]
+        self.assertIn("有効期限", sent_text)
+        self.assertTrue(inter.response.send_message.call_args.kwargs.get("ephemeral"))
+
+    async def test_handle_interaction_error_unifies_check_api_and_unexpected_errors(self) -> None:
+        guild = _make_guild(1000)
+        user = _make_member(user_id=2)
+
+        inter1 = _make_interaction(guild=guild, user=user)
+        await error_handlers.handle_interaction_error(
+            inter1,
+            reload_cog.NotBotOwner("オーナー限定テスト"),
+        )
+        self.assertEqual(inter1.response.send_message.call_args.args[0], "オーナー限定テスト")
+
+        inter2 = _make_interaction(guild=guild, user=user)
+        await error_handlers.handle_interaction_error(
+            inter2,
+            discord.app_commands.MissingPermissions(["administrator"]),
+        )
+        self.assertIn("管理者", inter2.response.send_message.call_args.args[0])
+
+        inter3 = _make_interaction(guild=guild, user=user)
+        wrapped = discord.app_commands.CommandInvokeError(MagicMock(), _make_forbidden())
+        with self.assertLogs("bot.error", level="WARNING"):
+            await error_handlers.handle_interaction_error(inter3, wrapped)
+        self.assertIn("権限が不足", inter3.response.send_message.call_args.args[0])
+
+        inter4 = _make_interaction(guild=guild, user=user)
+        with self.assertLogs("bot.error", level="ERROR"):
+            await error_handlers.handle_interaction_error(inter4, ValueError("boom"))
+        self.assertIn("予期しないエラー", inter4.response.send_message.call_args.args[0])
+
+    async def test_safe_view_and_safe_modal_delegate_on_error(self) -> None:
+        guild = _make_guild(1000)
+        user = _make_member(user_id=3)
+
+        view = absence.AbsenceButtonView()
+        inter1 = _make_interaction(guild=guild, user=user)
+        with self.assertLogs("bot.error", level="ERROR"):
+            await view.on_error(inter1, RuntimeError("view error"), view.open_modal)
+        self.assertIn("予期しないエラー", inter1.response.send_message.call_args.args[0])
+
+        modal = absence.AbsenceModal()
+        inter2 = _make_interaction(guild=guild, user=user)
+        with self.assertLogs("bot.error", level="WARNING"):
+            await modal.on_error(inter2, _make_forbidden())
+        self.assertIn("権限が不足", inter2.response.send_message.call_args.args[0])
 
 
 if __name__ == "__main__":
