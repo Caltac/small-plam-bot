@@ -1,16 +1,15 @@
-# 環境変数（トークン漏洩防止のため必ず除外）
+# 環境変数・サーバーごとの設定・ロックファイル
 .env
 guild_config.json
+.bot.lock
 
-# Python仮想環境・キャッシュ
-venv/
-.venv/
+# Python キャッシュ・仮想環境
 __pycache__/
 *.py[cod]
-*$py.class
+.venv/
+venv/
 
-# IDE・OS固有ファイル
+# エディタ・OS固有ファイル
 .vscode/
-.idea/
 .DS_Store
 Thumbs.db

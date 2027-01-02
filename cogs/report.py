@@ -4,6 +4,7 @@ import discord
 from discord.ext import commands
 
 from guild_config import get_guild_config
+from message.message_loader import get_message
 
 
 async def _resolve_sendable_channel(
@@ -25,34 +26,35 @@ async def _resolve_sendable_channel(
 
 def build_report_panel_embed() -> discord.Embed:
     return discord.Embed(
-        title="通報・トラブル報告窓口",
-        description=(
-            "下のボタンを押して報告フォームを入力・送信してください。\n"
-            "送信内容は運営チャンネルのみに届き、他のメンバーには表示されません。"
-        ),
+        title=get_message("report", "panel_title"),
+        description=get_message("report", "panel_description"),
         color=discord.Color.red(),
     )
 
 
-class ReportModal(discord.ui.Modal, title="通報・トラブル報告フォーム"):
-    subject = discord.ui.TextInput(
-        label="件名・対象",
-        placeholder="例：〇〇の件について / チャンネル内のトラブル報告",
-        required=True,
-        max_length=100,
-    )
-    details = discord.ui.TextInput(
-        label="詳しい内容",
-        style=discord.TextStyle.paragraph,
-        placeholder="状況や日時など、分かる範囲で記入してください。",
-        required=True,
-        max_length=1500,
-    )
+class ReportModal(discord.ui.Modal):
+    def __init__(self) -> None:
+        super().__init__(title=get_message("report", "modal_title"))
+        self.subject = discord.ui.TextInput(
+            label=get_message("report", "subject_label"),
+            placeholder=get_message("report", "subject_placeholder"),
+            required=True,
+            max_length=100,
+        )
+        self.details = discord.ui.TextInput(
+            label=get_message("report", "details_label"),
+            style=discord.TextStyle.paragraph,
+            placeholder=get_message("report", "details_placeholder"),
+            required=True,
+            max_length=1500,
+        )
+        self.add_item(self.subject)
+        self.add_item(self.details)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None:
             await interaction.response.send_message(
-                "サーバー内から送信してください。",
+                get_message("common", "guild_only_error"),
                 ephemeral=True,
             )
             return
@@ -65,14 +67,14 @@ class ReportModal(discord.ui.Modal, title="通報・トラブル報告フォー�
 
         if report_channel is None:
             await interaction.response.send_message(
-                "転送先チャンネルが未設定、またはアクセスできません。管理者に `/setting` での設定を確認してもらってください。",
+                get_message("common", "mod_channel_unconfigured"),
                 ephemeral=True,
             )
             return
 
         user = interaction.user
         embed = discord.Embed(
-            title="通報・トラブル報告が届きました",
+            title=get_message("report", "mod_embed_title"),
             color=discord.Color.red(),
             timestamp=discord.utils.utcnow(),
         )
@@ -80,21 +82,33 @@ class ReportModal(discord.ui.Modal, title="通報・トラブル報告フォー�
             name=f"{user.display_name} ({user.name})",
             icon_url=user.display_avatar.url,
         )
-        embed.add_field(name="報告者", value=f"{user.mention} (`{user.id}`)", inline=False)
-        embed.add_field(name="件名・対象", value=self.subject.value, inline=False)
-        embed.add_field(name="詳しい内容", value=self.details.value, inline=False)
+        embed.add_field(
+            name=get_message("report", "mod_field_reporter"),
+            value=f"{user.mention} (`{user.id}`)",
+            inline=False,
+        )
+        embed.add_field(
+            name=get_message("report", "mod_field_subject"),
+            value=self.subject.value,
+            inline=False,
+        )
+        embed.add_field(
+            name=get_message("report", "mod_field_details"),
+            value=self.details.value,
+            inline=False,
+        )
 
         try:
             await report_channel.send(embed=embed)
         except discord.Forbidden:
             await interaction.response.send_message(
-                "転送先チャンネルへの送信権限が不足しています。管理者にBotのチャンネル権限を確認してもらってください。",
+                get_message("common", "mod_channel_forbidden"),
                 ephemeral=True,
             )
             return
 
         await interaction.response.send_message(
-            "報告を受け付けました。運営チャンネルへ送信済みです。",
+            get_message("report", "submit_success"),
             ephemeral=True,
         )
 
@@ -104,6 +118,9 @@ class ReportButtonView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
+        self.open_modal.label = get_message("report", "button_label")
+        emoji = get_message("report", "button_emoji").strip()
+        self.open_modal.emoji = emoji or None
 
     @discord.ui.button(
         label="報告フォームを開く",

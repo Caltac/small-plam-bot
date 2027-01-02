@@ -4,6 +4,7 @@ import discord
 from discord.ext import commands
 
 from guild_config import get_guild_config
+from message.message_loader import get_message
 
 
 async def _resolve_sendable_channel(
@@ -25,34 +26,35 @@ async def _resolve_sendable_channel(
 
 def build_absence_panel_embed() -> discord.Embed:
     return discord.Embed(
-        title="参加・欠席申請 提出窓口",
-        description=(
-            "下のボタンを押して申請フォームを入力・送信してください。\n"
-            "送信内容は運営チャンネルのみに届き、他のメンバーには表示されません。"
-        ),
+        title=get_message("absence", "panel_title"),
+        description=get_message("absence", "panel_description"),
         color=discord.Color.green(),
     )
 
 
-class AbsenceModal(discord.ui.Modal, title="参加・欠席申請フォーム"):
-    period = discord.ui.TextInput(
-        label="共闘枠期間",
-        placeholder="例：1/10〜1/15（未定の場合は「未定」など）",
-        required=True,
-        max_length=100,
-    )
-    notes = discord.ui.TextInput(
-        label="備考・詳細",
-        style=discord.TextStyle.paragraph,
-        placeholder="連絡事項や補足があれば入力してください（任意）",
-        required=False,
-        max_length=1000,
-    )
+class AbsenceModal(discord.ui.Modal):
+    def __init__(self) -> None:
+        super().__init__(title=get_message("absence", "modal_title"))
+        self.period = discord.ui.TextInput(
+            label=get_message("absence", "period_label"),
+            placeholder=get_message("absence", "period_placeholder"),
+            required=True,
+            max_length=100,
+        )
+        self.notes = discord.ui.TextInput(
+            label=get_message("absence", "notes_label"),
+            style=discord.TextStyle.paragraph,
+            placeholder=get_message("absence", "notes_placeholder"),
+            required=False,
+            max_length=1000,
+        )
+        self.add_item(self.period)
+        self.add_item(self.notes)
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None:
             await interaction.response.send_message(
-                "サーバー内から送信してください。",
+                get_message("common", "guild_only_error"),
                 ephemeral=True,
             )
             return
@@ -63,14 +65,14 @@ class AbsenceModal(discord.ui.Modal, title="参加・欠席申請フォーム"):
 
         if mod_channel is None:
             await interaction.response.send_message(
-                "転送先チャンネルが未設定、またはアクセスできません。管理者に `/setting` での設定を確認してもらってください。",
+                get_message("common", "mod_channel_unconfigured"),
                 ephemeral=True,
             )
             return
 
         user = interaction.user
         embed = discord.Embed(
-            title="参加・欠席申請が届きました",
+            title=get_message("absence", "mod_embed_title"),
             color=discord.Color.green(),
             timestamp=discord.utils.utcnow(),
         )
@@ -78,11 +80,19 @@ class AbsenceModal(discord.ui.Modal, title="参加・欠席申請フォーム"):
             name=f"{user.display_name} ({user.name})",
             icon_url=user.display_avatar.url,
         )
-        embed.add_field(name="提出者", value=f"{user.mention} (`{user.id}`)", inline=False)
-        embed.add_field(name="共闘枠期間", value=self.period.value, inline=False)
         embed.add_field(
-            name="備考・詳細",
-            value=self.notes.value.strip() if self.notes.value.strip() else "なし",
+            name=get_message("absence", "mod_field_submitter"),
+            value=f"{user.mention} (`{user.id}`)",
+            inline=False,
+        )
+        embed.add_field(
+            name=get_message("absence", "mod_field_period"),
+            value=self.period.value,
+            inline=False,
+        )
+        embed.add_field(
+            name=get_message("absence", "mod_field_notes"),
+            value=self.notes.value.strip() or get_message("absence", "notes_empty_fallback"),
             inline=False,
         )
 
@@ -90,13 +100,13 @@ class AbsenceModal(discord.ui.Modal, title="参加・欠席申請フォーム"):
             await mod_channel.send(embed=embed)
         except discord.Forbidden:
             await interaction.response.send_message(
-                "転送先チャンネルへの送信権限が不足しています。管理者にBotのチャンネル権限を確認してもらってください。",
+                get_message("common", "mod_channel_forbidden"),
                 ephemeral=True,
             )
             return
 
         await interaction.response.send_message(
-            "申請を受け付けました。運営チャンネルへ送信済みです。",
+            get_message("absence", "submit_success"),
             ephemeral=True,
         )
 
@@ -106,6 +116,9 @@ class AbsenceButtonView(discord.ui.View):
 
     def __init__(self) -> None:
         super().__init__(timeout=None)
+        self.open_modal.label = get_message("absence", "button_label")
+        emoji = get_message("absence", "button_emoji").strip()
+        self.open_modal.emoji = emoji or None
 
     @discord.ui.button(
         label="申請フォームを開く",

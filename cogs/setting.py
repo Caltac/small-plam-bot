@@ -8,6 +8,7 @@ from discord.ext import commands
 from cogs.absence import AbsenceButtonView, build_absence_panel_embed
 from cogs.report import ReportButtonView, build_report_panel_embed
 from guild_config import get_guild_config, reset_guild_config, update_guild_config
+from message.message_loader import get_message
 
 logger = logging.getLogger("bot.setting")
 
@@ -79,11 +80,8 @@ def _build_setting_embed(
                 warnings.append(f"- {label} ({ch.mention}): {', '.join(missing)} が不足")
 
     embed = discord.Embed(
-        title=f"⚙️ {guild.name} のBot設定パネル（管理者専用）",
-        description=(
-            "下のプルダウンでチャンネルを選び、最下段のボタンから窓口メッセージを設置します。\n"
-            "設置されたフォーム呼び出しボタンは、チャンネルを見られるメンバー全員が利用できます。"
-        ),
+        title=get_message("setting", "panel_title", guild_name=guild.name),
+        description=get_message("setting", "panel_description"),
         color=discord.Color.orange() if warnings else discord.Color.blurple(),
     )
 
@@ -154,7 +152,7 @@ async def _deploy_panel(
         old_msg_id = cfg.get("absence_panel_message_id")
         embed = build_absence_panel_embed()
         view: discord.ui.View = AbsenceButtonView()
-        forum_title = "参加・欠席申請 提出窓口"
+        forum_title = get_message("absence", "forum_thread_title")
         panel_ch_key = "absence_panel_channel_id"
         panel_msg_key = "absence_panel_message_id"
     else:
@@ -164,7 +162,7 @@ async def _deploy_panel(
         old_msg_id = cfg.get("report_panel_message_id")
         embed = build_report_panel_embed()
         view = ReportButtonView()
-        forum_title = "通報・トラブル報告窓口"
+        forum_title = get_message("report", "forum_thread_title")
         panel_ch_key = "report_panel_channel_id"
         panel_msg_key = "report_panel_message_id"
 
@@ -216,6 +214,38 @@ async def _deploy_panel(
         },
     )
     return True, f"✅ {label}: {destination} に設置しました。"
+
+
+async def _refresh_deployed_panel(guild: discord.Guild, kind: str) -> str:
+    """設置済みの窓口メッセージを削除せず、messages.json の最新文言で上書き更新する。"""
+    cfg = get_guild_config(guild.id)
+
+    if kind == "absence":
+        label = "参加・欠席申請"
+        ch_id = cfg.get("absence_panel_channel_id")
+        msg_id = cfg.get("absence_panel_message_id")
+        embed = build_absence_panel_embed()
+        view: discord.ui.View = AbsenceButtonView()
+    else:
+        label = "通報・トラブル報告"
+        ch_id = cfg.get("report_panel_channel_id")
+        msg_id = cfg.get("report_panel_message_id")
+        embed = build_report_panel_embed()
+        view = ReportButtonView()
+
+    if not ch_id or not msg_id:
+        return f"➖ {label}: 未設置のためスキップ"
+
+    ch = await _resolve_guild_channel(guild, ch_id)
+    if not isinstance(ch, (discord.TextChannel, discord.Thread)):
+        return f"❌ {label}: 設置先チャンネルが見つかりません"
+
+    try:
+        msg = await ch.fetch_message(msg_id)
+        await msg.edit(embed=embed, view=view)
+        return f"🔄 {label}: 文言を更新しました"
+    except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+        return f"❌ {label}: メッセージの更新に失敗しました（再設置してください）"
 
 
 class _ChannelConfigSelect(discord.ui.ChannelSelect):
@@ -311,7 +341,7 @@ class SettingPanelView(discord.ui.View):
             or not interaction.user.guild_permissions.administrator
         ):
             await interaction.response.send_message(
-                "この設定パネルはサーバーの「管理者」権限を持つメンバーのみ操作できます。",
+                get_message("common", "admin_only_error"),
                 ephemeral=True,
             )
             return False
@@ -360,6 +390,23 @@ class SettingPanelView(discord.ui.View):
         )
         await interaction.edit_original_response(embed=embed, view=new_view)
 
+    @discord.ui.button(label="文言を更新", style=discord.ButtonStyle.secondary, row=4)
+    async def refresh_texts(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
+        assert interaction.guild is not None
+        await interaction.response.defer()
+        msg_absence = await _refresh_deployed_panel(interaction.guild, "absence")
+        msg_report = await _refresh_deployed_panel(interaction.guild, "report")
+        new_view = SettingPanelView(interaction.guild)
+        embed = _build_setting_embed(
+            interaction.guild,
+            status_note=f"{msg_absence}\n{msg_report}",
+        )
+        await interaction.edit_original_response(embed=embed, view=new_view)
+
     @discord.ui.button(label="設定リセット", style=discord.ButtonStyle.secondary, row=4)
     async def reset_all(
         self,
@@ -399,25 +446,18 @@ class SettingCog(commands.Cog):
             return
 
         embed = discord.Embed(
-            title=f"「{guild.name}」への導入ありがとうございます",
-            description=(
-                "初期設定はサーバー内の任意のチャンネルで **`/setting`** を実行してください。\n"
-                "設定パネルは **管理者権限を持つメンバーのみ** 実行・閲覧できます（本人限定表示のため一般メンバーには見えません）。"
-            ),
+            title=get_message("setting", "join_dm_title", guild_name=guild.name),
+            description=get_message("setting", "join_dm_description"),
             color=discord.Color.blurple(),
         )
         embed.add_field(
-            name="初期設定の流れ",
-            value=(
-                "1. サーバー内で `/setting` を実行\n"
-                "2. プルダウンで「参加申請」「通報・報告」それぞれの設置先・転送先チャンネルを選択\n"
-                "3. 下部の設置ボタンを押すと、指定チャンネルにフォーム呼び出しボタンが投稿されます"
-            ),
+            name=get_message("setting", "join_dm_steps_title"),
+            value=get_message("setting", "join_dm_steps_body"),
             inline=False,
         )
         embed.add_field(
-            name="Botに必要なチャンネル権限（特に鍵付きチャンネル）",
-            value="・チャンネルを見る\n・メッセージを送信（フォーラムの場合はスレッドでメッセージを送信）\n・埋め込みリンク",
+            name=get_message("setting", "join_dm_perms_title"),
+            value=get_message("setting", "join_dm_perms_body"),
             inline=False,
         )
 
@@ -451,7 +491,7 @@ class SettingCog(commands.Cog):
     ) -> None:
         if isinstance(error, app_commands.MissingPermissions):
             await interaction.response.send_message(
-                "このコマンドはサーバーの「管理者」権限を持つメンバーのみ実行できます。",
+                get_message("common", "admin_only_error"),
                 ephemeral=True,
             )
             return

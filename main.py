@@ -4,9 +4,10 @@ from pathlib import Path
 from typing import Optional
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
+
+from process_lock import LOCK_FILE_PATH, SingleInstanceError, SingleInstanceLock
 
 load_dotenv()
 
@@ -18,6 +19,11 @@ logging.basicConfig(
 logger = logging.getLogger("bot")
 
 COGS_DIR = Path(__file__).parent / "cogs"
+
+
+def _get_dev_guild() -> Optional[discord.Object]:
+    raw = os.getenv("DEV_GUILD_ID", "").strip()
+    return discord.Object(id=int(raw)) if raw.isdigit() else None
 
 
 def discover_extensions() -> list[str]:
@@ -45,7 +51,22 @@ class MyBot(commands.Bot):
                 logger.exception("拡張の読み込みに失敗しました: %s", ext)
 
         synced = await self.tree.sync()
-        logger.info("スラッシュコマンドを同期しました（%d 件）", len(synced))
+        logger.info("グローバルコマンドを同期しました（%d 件）", len(synced))
+
+        dev_guild = _get_dev_guild()
+        if dev_guild is not None:
+            try:
+                dev_synced = await self.tree.sync(guild=dev_guild)
+                logger.info(
+                    "管理サーバー (%s) 専用コマンドを同期しました（%d 件）",
+                    dev_guild.id,
+                    len(dev_synced),
+                )
+            except discord.HTTPException:
+                logger.exception(
+                    "管理サーバー (%s) のコマンド同期に失敗しました。DEV_GUILD_ID を確認してください。",
+                    dev_guild.id,
+                )
 
     async def on_ready(self) -> None:
         if self.user is not None:
@@ -55,82 +76,19 @@ class MyBot(commands.Bot):
 bot = MyBot()
 
 
-async def cog_name_autocomplete(
-    interaction: discord.Interaction,
-    current: str,
-) -> list[app_commands.Choice[str]]:
-    choices: list[app_commands.Choice[str]] = []
-    for ext in discover_extensions():
-        short_name = ext.removeprefix("cogs.")
-        if current.lower() in short_name.lower():
-            choices.append(app_commands.Choice(name=short_name, value=short_name))
-    return choices[:25]
-
-
-@bot.tree.command(name="reload", description="Cogを再読み込みします（管理者専用・未指定で全件）")
-@app_commands.describe(
-    cog="再読み込みするCog名（例: setting, absence, report）。空欄なら全て再読み込み",
-    sync="スラッシュコマンドも再同期するか（デフォルト: True）",
-)
-@app_commands.autocomplete(cog=cog_name_autocomplete)
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.checks.has_permissions(administrator=True)
-async def reload_cogs(
-    interaction: discord.Interaction,
-    cog: Optional[str] = None,
-    sync: bool = True,
-) -> None:
-    await interaction.response.defer(ephemeral=True)
-
-    if cog:
-        ext_name = cog if cog.startswith("cogs.") else f"cogs.{cog}"
-        targets = [ext_name]
-    else:
-        targets = discover_extensions()
-
-    results: list[str] = []
-    for ext in targets:
-        try:
-            if ext in bot.extensions:
-                await bot.reload_extension(ext)
-                results.append(f"✅ 再読み込み: `{ext}`")
-            else:
-                await bot.load_extension(ext)
-                results.append(f"🆕 新規読み込み: `{ext}`")
-        except Exception as e:
-            logger.exception("Cogの読み込みに失敗しました: %s", ext)
-            results.append(f"❌ 失敗: `{ext}` ({type(e).__name__}: {e})")
-
-    if sync:
-        synced = await bot.tree.sync()
-        results.append(f"🔄 コマンド同期完了（{len(synced)} 件）")
-
-    await interaction.followup.send("\n".join(results), ephemeral=True)
-
-
-@reload_cogs.error
-async def reload_cogs_error(
-    interaction: discord.Interaction,
-    error: app_commands.AppCommandError,
-) -> None:
-    if isinstance(error, app_commands.MissingPermissions):
-        message = "このコマンドはサーバーの「管理者」権限を持つメンバーのみ実行できます。"
-        if interaction.response.is_done():
-            await interaction.followup.send(message, ephemeral=True)
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
-        return
-    raise error
-
-
 def main() -> None:
     token = os.getenv("DISCORD_TOKEN")
     if not token:
         raise RuntimeError(
             ".env に DISCORD_TOKEN が設定されていません。値を確認してから再実行してください。"
         )
-    bot.run(token, log_handler=None)
+
+    try:
+        with SingleInstanceLock(LOCK_FILE_PATH):
+            bot.run(token, log_handler=None)
+    except SingleInstanceError as exc:
+        logger.error("%s", exc)
+        raise SystemExit(1) from exc
 
 
 if __name__ == "__main__":

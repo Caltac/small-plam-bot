@@ -1,3 +1,4 @@
+import json
 import os
 import sys
 import tempfile
@@ -16,7 +17,9 @@ import discord
 
 import guild_config
 import main as bot_main
-from cogs import absence, report, setting
+import process_lock
+from cogs import absence, reload as reload_cog, report, setting
+from message import message_loader
 
 
 def _make_forbidden(message: str = "Missing Permissions") -> discord.Forbidden:
@@ -52,8 +55,10 @@ def _make_text_channel(
     ch.permissions_for.return_value = perms or _make_permissions()
     posted_msg = MagicMock()
     posted_msg.id = channel_id * 10 + 1
+    posted_msg.edit = AsyncMock()
+    posted_msg.delete = AsyncMock()
     ch.send = AsyncMock(return_value=posted_msg)
-    ch.fetch_message = AsyncMock()
+    ch.fetch_message = AsyncMock(return_value=posted_msg)
     return ch
 
 
@@ -186,12 +191,83 @@ class TestGuildConfig(unittest.TestCase):
         self.assertEqual(guild_config.get_guild_config(222)["absence_mod_channel_id"], 2002)
 
 
-class TestMainUtilities(unittest.TestCase):
+class TestMessageLoader(unittest.TestCase):
+    def setUp(self) -> None:
+        self.orig_messages_path = message_loader.MESSAGES_PATH
+        self.tmp_dir = tempfile.TemporaryDirectory()
+        self.messages_file = Path(self.tmp_dir.name) / "message.json"
+        self.patcher = patch.object(message_loader, "MESSAGES_PATH", self.messages_file)
+        self.patcher.start()
+        message_loader.reset_message_cache()
+
+    def tearDown(self) -> None:
+        message_loader.reset_message_cache()
+        self.patcher.stop()
+        self.tmp_dir.cleanup()
+
+    def test_default_messages_path_points_to_message_dir(self) -> None:
+        self.assertEqual(self.orig_messages_path.parent.name, "message")
+        self.assertEqual(self.orig_messages_path.name, "message.json")
+
+    def test_missing_file_uses_default_messages(self) -> None:
+        self.assertEqual(
+            message_loader.get_message("absence", "panel_title"),
+            "参加・欠席申請 提出窓口",
+        )
+        self.assertIn("\n", message_loader.get_message("absence", "panel_description"))
+
+    def test_partial_override_and_list_join(self) -> None:
+        self.messages_file.write_text(
+            json.dumps(
+                {
+                    "absence": {
+                        "panel_title": "カスタム申請窓口",
+                        "panel_description": ["1行目の案内", "2行目の案内"],
+                    }
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            message_loader.get_message("absence", "panel_title"),
+            "カスタム申請窓口",
+        )
+        self.assertEqual(
+            message_loader.get_message("absence", "panel_description"),
+            "1行目の案内\n2行目の案内",
+        )
+        # 未指定キーはデフォルトへフォールバック
+        self.assertEqual(
+            message_loader.get_message("absence", "button_label"),
+            "申請フォームを開く",
+        )
+
+    def test_corrupted_json_and_broken_placeholder_fall_back_safely(self) -> None:
+        self.messages_file.write_text("{broken", encoding="utf-8")
+        self.assertEqual(
+            message_loader.get_message("report", "panel_title"),
+            "通報・トラブル報告窓口",
+        )
+
+        message_loader.reset_message_cache()
+        self.messages_file.write_text(
+            json.dumps({"setting": {"panel_title": "{unknown_key} パネル"}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            message_loader.get_message("setting", "panel_title", guild_name="Aspiration"),
+            "⚙️ Aspiration のBot設定パネル（管理者専用）",
+        )
+
+
+class TestMainUtilitiesAndSecurity(unittest.IsolatedAsyncioTestCase):
     def test_discover_extensions_ignores_underscore_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             cogs_dir = Path(tmp)
             (cogs_dir / "__init__.py").write_text("", encoding="utf-8")
             (cogs_dir / "_helper.py").write_text("", encoding="utf-8")
+            (cogs_dir / "reload.py").write_text("", encoding="utf-8")
             (cogs_dir / "setting.py").write_text("", encoding="utf-8")
             (cogs_dir / "absence.py").write_text("", encoding="utf-8")
             (cogs_dir / "report.py").write_text("", encoding="utf-8")
@@ -199,23 +275,82 @@ class TestMainUtilities(unittest.TestCase):
             with patch.object(bot_main, "COGS_DIR", cogs_dir):
                 exts = bot_main.discover_extensions()
 
-        self.assertEqual(exts, ["cogs.absence", "cogs.report", "cogs.setting"])
+        self.assertEqual(exts, ["cogs.absence", "cogs.reload", "cogs.report", "cogs.setting"])
 
     def test_main_raises_when_token_missing(self) -> None:
         with patch.dict(os.environ, {}, clear=True):
             with self.assertRaises(RuntimeError):
                 bot_main.main()
 
+    async def test_is_bot_owner_allows_owner_and_blocks_other_admins(self) -> None:
+        guild = _make_guild(1000)
+        owner_inter = _make_interaction(guild=guild, user=_make_member(user_id=1, is_admin=True))
+        other_admin_inter = _make_interaction(
+            guild=guild, user=_make_member(user_id=2, is_admin=True)
+        )
+
+        owner_inter.client = MagicMock()
+        owner_inter.client.is_owner = AsyncMock(return_value=True)
+        self.assertTrue(await reload_cog.is_bot_owner(owner_inter))
+
+        other_admin_inter.client = MagicMock()
+        other_admin_inter.client.is_owner = AsyncMock(return_value=False)
+        with self.assertRaises(reload_cog.NotBotOwner):
+            await reload_cog.is_bot_owner(other_admin_inter)
+
+    async def test_reload_cog_setup_scopes_to_dev_guild_when_configured(self) -> None:
+        bot = MagicMock()
+        bot.add_cog = AsyncMock()
+
+        with patch.dict(os.environ, {"DEV_GUILD_ID": "999999"}, clear=False):
+            await reload_cog.setup(bot)
+        _, kwargs = bot.add_cog.call_args
+        self.assertEqual(kwargs["guild"].id, 999999)
+
+        bot.add_cog.reset_mock()
+        with patch.dict(os.environ, {"DEV_GUILD_ID": ""}, clear=False):
+            await reload_cog.setup(bot)
+        _, kwargs2 = bot.add_cog.call_args
+        self.assertNotIn("guild", kwargs2)
+
+    def test_single_instance_lock_blocks_second_process_and_releases(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lock_path = Path(tmp) / ".bot.lock"
+            lock1 = process_lock.SingleInstanceLock(lock_path)
+            lock2 = process_lock.SingleInstanceLock(lock_path)
+            lock3 = process_lock.SingleInstanceLock(lock_path)
+
+            lock1.acquire()
+            try:
+                with self.assertRaises(process_lock.SingleInstanceError):
+                    lock2.acquire()
+            finally:
+                lock1.release()
+
+            # 解放後はコンテキストマネージャで再取得でき、保持中は別ロックを拒否する
+            with lock2:
+                with self.assertRaises(process_lock.SingleInstanceError):
+                    lock3.acquire()
+
+            # Windowsの強制ファイルロックを避けるため、解放後にPID書き込み内容を確認
+            self.assertEqual(lock_path.read_text(encoding="utf-8").strip(), str(os.getpid()))
+
 
 class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.config_file = Path(self.tmp_dir.name) / "guild_config.json"
-        self.patcher = patch.object(guild_config, "CONFIG_PATH", self.config_file)
-        self.patcher.start()
+        self.messages_file = Path(self.tmp_dir.name) / "message.json"
+        self.cfg_patcher = patch.object(guild_config, "CONFIG_PATH", self.config_file)
+        self.msg_patcher = patch.object(message_loader, "MESSAGES_PATH", self.messages_file)
+        self.cfg_patcher.start()
+        self.msg_patcher.start()
+        message_loader.reset_message_cache()
 
     def tearDown(self) -> None:
-        self.patcher.stop()
+        message_loader.reset_message_cache()
+        self.msg_patcher.stop()
+        self.cfg_patcher.stop()
         self.tmp_dir.cleanup()
 
     def test_check_missing_permissions_text_and_forum(self) -> None:
@@ -311,6 +446,28 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(cfg2["absence_panel_channel_id"], 102)
         self.assertEqual(cfg2["absence_panel_message_id"], 1021)
 
+    async def test_refresh_deployed_panel_updates_existing_message(self) -> None:
+        ch = _make_text_channel(101)
+        posted_msg = MagicMock()
+        posted_msg.edit = AsyncMock()
+        ch.fetch_message = AsyncMock(return_value=posted_msg)
+        guild = _make_guild(1000, {101: ch})
+
+        guild_config.update_guild_config(
+            1000,
+            absence_panel_channel_id=101,
+            absence_panel_message_id=1011,
+        )
+        self.messages_file.write_text(
+            json.dumps({"absence": {"panel_title": "更新後タイトル"}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+
+        result = await setting._refresh_deployed_panel(guild, "absence")
+        self.assertIn("文言を更新しました", result)
+        posted_msg.edit.assert_awaited_once()
+        self.assertEqual(posted_msg.edit.call_args.kwargs["embed"].title, "更新後タイトル")
+
     async def test_deploy_panel_to_forum_channel_with_required_tag(self) -> None:
         forum_ch = _make_forum_channel(201, require_tag=True)
         guild = _make_guild(1000, {201: forum_ch})
@@ -331,7 +488,6 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         bot = MagicMock()
         cog = setting.SettingCog(bot)
 
-        # オーナーへDM送信成功
         owner = MagicMock()
         owner.id = 777
         owner.send = AsyncMock()
@@ -342,7 +498,6 @@ class TestSettingCogAndDeploy(unittest.IsolatedAsyncioTestCase):
         await cog.on_guild_join(guild)
         owner.send.assert_awaited_once()
 
-        # DMが閉じている（403）場合も例外で落ちない
         owner.send = AsyncMock(side_effect=_make_forbidden("Cannot send messages to this user"))
         await cog.on_guild_join(guild)
         owner.send.assert_awaited_once()
@@ -352,11 +507,17 @@ class TestAbsenceAndReportForms(unittest.IsolatedAsyncioTestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.config_file = Path(self.tmp_dir.name) / "guild_config.json"
-        self.patcher = patch.object(guild_config, "CONFIG_PATH", self.config_file)
-        self.patcher.start()
+        self.messages_file = Path(self.tmp_dir.name) / "message.json"
+        self.cfg_patcher = patch.object(guild_config, "CONFIG_PATH", self.config_file)
+        self.msg_patcher = patch.object(message_loader, "MESSAGES_PATH", self.messages_file)
+        self.cfg_patcher.start()
+        self.msg_patcher.start()
+        message_loader.reset_message_cache()
 
     def tearDown(self) -> None:
-        self.patcher.stop()
+        message_loader.reset_message_cache()
+        self.msg_patcher.stop()
+        self.cfg_patcher.stop()
         self.tmp_dir.cleanup()
 
     async def test_persistent_views_open_modal_for_regular_members(self) -> None:
