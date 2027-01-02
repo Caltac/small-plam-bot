@@ -1,117 +1,132 @@
-import os
-from datetime import datetime, timezone, timedelta
+from typing import Optional
 
 import discord
-from discord import app_commands
 from discord.ext import commands
 
-JST = timezone(timedelta(hours=+9), 'JST')
+from guild_config import get_guild_config
 
 
-def get_report_channel_id() -> int:
-    # REPORT_CHANNEL_ID が未設定の場合は MOD_CHANNEL_ID を使用
-    channel_id_str = os.getenv("REPORT_CHANNEL_ID") or os.getenv("MOD_CHANNEL_ID")
-    return int(channel_id_str)
+async def _resolve_sendable_channel(
+    guild: discord.Guild,
+    channel_id: Optional[int],
+) -> Optional[discord.TextChannel | discord.Thread]:
+    if not channel_id:
+        return None
+    channel = guild.get_channel_or_thread(channel_id)
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(channel_id)
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return None
+    if isinstance(channel, (discord.TextChannel, discord.Thread)):
+        return channel
+    return None
 
 
-# 通報フォーム（モーダル）
-class ReportModal(discord.ui.Modal, title="問題・トラブルの通報"):
-    category = discord.ui.TextInput(
-        label="問題の種類",
-        placeholder="例：暴言・荒らし、ルール違反、トラブル、その他",
-        required=True,
-        max_length=100,
+def build_report_panel_embed() -> discord.Embed:
+    return discord.Embed(
+        title="通報・トラブル報告窓口",
+        description=(
+            "下のボタンを押して報告フォームを入力・送信してください。\n"
+            "送信内容は運営チャンネルのみに届き、他のメンバーには表示されません。"
+        ),
+        color=discord.Color.red(),
     )
-    target = discord.ui.TextInput(
-        label="対象者・発生場所（任意）",
-        placeholder="例：〇〇さん / #雑談チャンネル など",
-        required=False,
+
+
+class ReportModal(discord.ui.Modal, title="通報・トラブル報告フォーム"):
+    subject = discord.ui.TextInput(
+        label="件名・対象",
+        placeholder="例：〇〇の件について / チャンネル内のトラブル報告",
+        required=True,
         max_length=100,
     )
     details = discord.ui.TextInput(
-        label="詳細・経緯",
+        label="詳しい内容",
         style=discord.TextStyle.paragraph,
-        placeholder="いつ・どのような問題があったか、具体的にご記入ください。",
+        placeholder="状況や日時など、分かる範囲で記入してください。",
         required=True,
-        max_length=1000,
+        max_length=1500,
     )
 
-    async def on_submit(self, interaction: discord.Interaction):
-        report_channel = interaction.client.get_channel(get_report_channel_id())
-        if report_channel is None:
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if interaction.guild is None:
             await interaction.response.send_message(
-                "エラー：通報の転送先チャンネルが見つかりません。管理者に連絡してください。",
+                "サーバー内から送信してください。",
                 ephemeral=True,
             )
             return
 
-        now = datetime.now(JST)
+        cfg = get_guild_config(interaction.guild.id)
+        report_channel_id = (
+            cfg.get("report_mod_channel_id") or cfg.get("absence_mod_channel_id")
+        )
+        report_channel = await _resolve_sendable_channel(interaction.guild, report_channel_id)
+
+        if report_channel is None:
+            await interaction.response.send_message(
+                "転送先チャンネルが未設定、またはアクセスできません。管理者に `/setting` での設定を確認してもらってください。",
+                ephemeral=True,
+            )
+            return
+
+        user = interaction.user
         embed = discord.Embed(
-            title="🚨 問題通報のお知らせ",
+            title="通報・トラブル報告が届きました",
             color=discord.Color.red(),
-            timestamp=now,
+            timestamp=discord.utils.utcnow(),
         )
         embed.set_author(
-            name=interaction.user.display_name,
-            icon_url=interaction.user.display_avatar.url,
+            name=f"{user.display_name} ({user.name})",
+            icon_url=user.display_avatar.url,
         )
-        embed.add_field(name="通報者", value=interaction.user.mention, inline=True)
-        embed.add_field(name="問題の種類", value=self.category.value, inline=True)
-        embed.add_field(
-            name="対象者・発生場所",
-            value=self.target.value if self.target.value else "指定なし",
-            inline=False,
-        )
-        embed.add_field(name="詳細・経緯", value=self.details.value, inline=False)
-        embed.set_footer(text=f"Reporter User ID: {interaction.user.id}")
+        embed.add_field(name="報告者", value=f"{user.mention} (`{user.id}`)", inline=False)
+        embed.add_field(name="件名・対象", value=self.subject.value, inline=False)
+        embed.add_field(name="詳しい内容", value=self.details.value, inline=False)
 
-        await report_channel.send(embed=embed)
+        try:
+            await report_channel.send(embed=embed)
+        except discord.Forbidden:
+            await interaction.response.send_message(
+                "転送先チャンネルへの送信権限が不足しています。管理者にBotのチャンネル権限を確認してもらってください。",
+                ephemeral=True,
+            )
+            return
+
         await interaction.response.send_message(
-            "通報を受け付けました。モデレーターが確認のうえ対応いたします。\n"
-            "※この内容が他のメンバーに公開されることはありません。",
+            "報告を受け付けました。運営チャンネルへ送信済みです。",
             ephemeral=True,
         )
 
 
-# 通報 常設ボタン（View）
 class ReportButtonView(discord.ui.View):
-    def __init__(self):
+    """権限チェックなし。ボタンが見えるメンバーなら誰でも入力フォームを開ける。"""
+
+    def __init__(self) -> None:
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="問題を報告・通報する",
+        label="報告フォームを開く",
         style=discord.ButtonStyle.danger,
         emoji="🚨",
-        custom_id="persistent_view:report_submit_button",
+        custom_id="persistent:report_open_modal",
     )
-    async def report_button(
-        self, interaction: discord.Interaction, button: discord.ui.Button
-    ):
+    async def open_modal(
+        self,
+        interaction: discord.Interaction,
+        button: discord.ui.Button,
+    ) -> None:
         await interaction.response.send_modal(ReportModal())
 
 
-# Cog本体
 class ReportCog(commands.Cog):
-    def __init__(self, bot: commands.Bot):
+    def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
 
-    @app_commands.command(
-        name="setup_report", description="問題・トラブルの通報ボタンを設置します"
-    )
-    @app_commands.default_permissions(administrator=True)
-    async def setup_report(self, interaction: discord.Interaction):
-        embed = discord.Embed(
-            title="🚨 問題・トラブル 通報窓口",
-            description=(
-                "サーバー内でのルール違反やトラブル、困りごとがあれば下のボタンからご報告ください。\n"
-                "※通報内容はモデレーターのみに共有され、他のメンバーには一切見えません。"
-            ),
-            color=discord.Color.red(),
-        )
-        await interaction.channel.send(embed=embed, view=ReportButtonView())
-        await interaction.response.send_message("通報ボタンを設置しました。", ephemeral=True)
+    async def cog_load(self) -> None:
+        # Bot再起動後も既存ボタンがそのまま動作するよう永続ビューを登録
+        self.bot.add_view(ReportButtonView())
 
 
-async def setup(bot: commands.Bot):
-    bot.add_view(ReportButtonView())
+async def setup(bot: commands.Bot) -> None:
     await bot.add_cog(ReportCog(bot))

@@ -1,5 +1,6 @@
 # 環境変数（トークン漏洩防止のため必ず除外）
 .env
+guild_config.json
 
 # Python仮想環境・キャッシュ
 venv/

@@ -1,81 +1,137 @@
+import logging
 import os
+from pathlib import Path
+from typing import Optional
+
 import discord
 from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-# === .envファイルから設定を読み込む ===
 load_dotenv()
 
-TOKEN = os.getenv("DISCORD_TOKEN")
-MOD_CHANNEL_ID_STR = os.getenv("MOD_CHANNEL_ID")
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)-8s %(name)s %(message)s",
+    datefmt="%Y-%m-%d %H:%M:%S",
+)
+logger = logging.getLogger("bot")
 
-if not TOKEN or not MOD_CHANNEL_ID_STR:
-    raise ValueError(".envファイルに DISCORD_TOKEN と MOD_CHANNEL_ID を設定してください。")
+COGS_DIR = Path(__file__).parent / "cogs"
 
-# 読み込むCogのリスト
-INITIAL_EXTENSIONS = [
-    "cogs.absence",
-    "cogs.report",
-]
+
+def discover_extensions() -> list[str]:
+    if not COGS_DIR.exists():
+        return []
+    extensions: list[str] = []
+    for path in sorted(COGS_DIR.glob("*.py")):
+        if path.name.startswith("_"):
+            continue
+        extensions.append(f"cogs.{path.stem}")
+    return extensions
 
 
 class MyBot(commands.Bot):
-    def __init__(self):
+    def __init__(self) -> None:
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
 
-    async def setup_hook(self):
-        # 各機能（Cog）を読み込む
-        for extension in INITIAL_EXTENSIONS:
-            await self.load_extension(extension)
+    async def setup_hook(self) -> None:
+        for ext in discover_extensions():
+            try:
+                await self.load_extension(ext)
+                logger.info("拡張を読み込みました: %s", ext)
+            except Exception:
+                logger.exception("拡張の読み込みに失敗しました: %s", ext)
 
-        # スラッシュコマンドをDiscordに同期（必ずload_extensionの後に実行）
-        await self.tree.sync()
+        synced = await self.tree.sync()
+        logger.info("スラッシュコマンドを同期しました（%d 件）", len(synced))
 
-    async def on_ready(self):
-        print(f"ログインしました: {self.user} (ID: {self.user.id})")
+    async def on_ready(self) -> None:
+        if self.user is not None:
+            logger.info("ログインしました: %s (ID: %s)", self.user, self.user.id)
 
 
 bot = MyBot()
 
 
-# === Cog再読み込み用スラッシュコマンド（管理者のみ） ===
-@bot.tree.command(name="reload", description="指定した機能（Cog）を再読み込みします")
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(target="再読み込みする対象を選択してください")
-@app_commands.choices(
-    target=[
-        app_commands.Choice(name="すべて (all)", value="all"),
-        app_commands.Choice(name="共闘枠参加申請 (cogs.absence)", value="cogs.absence"),
-        app_commands.Choice(name="問題通報 (cogs.report)", value="cogs.report"),
-    ]
-)
-async def reload_cog(
+async def cog_name_autocomplete(
     interaction: discord.Interaction,
-    target: app_commands.Choice[str],
-):
-    # 処理に少し時間がかかる場合があるため先に応答を保留（本人だけに見える）
+    current: str,
+) -> list[app_commands.Choice[str]]:
+    choices: list[app_commands.Choice[str]] = []
+    for ext in discover_extensions():
+        short_name = ext.removeprefix("cogs.")
+        if current.lower() in short_name.lower():
+            choices.append(app_commands.Choice(name=short_name, value=short_name))
+    return choices[:25]
+
+
+@bot.tree.command(name="reload", description="Cogを再読み込みします（管理者専用・未指定で全件）")
+@app_commands.describe(
+    cog="再読み込みするCog名（例: setting, absence, report）。空欄なら全て再読み込み",
+    sync="スラッシュコマンドも再同期するか（デフォルト: True）",
+)
+@app_commands.autocomplete(cog=cog_name_autocomplete)
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.checks.has_permissions(administrator=True)
+async def reload_cogs(
+    interaction: discord.Interaction,
+    cog: Optional[str] = None,
+    sync: bool = True,
+) -> None:
     await interaction.response.defer(ephemeral=True)
 
-    targets = INITIAL_EXTENSIONS if target.value == "all" else [target.value]
-    results = []
+    if cog:
+        ext_name = cog if cog.startswith("cogs.") else f"cogs.{cog}"
+        targets = [ext_name]
+    else:
+        targets = discover_extensions()
 
+    results: list[str] = []
     for ext in targets:
         try:
-            await bot.reload_extension(ext)
-            results.append(f"✅ `{ext}` を再読み込みしました。")
+            if ext in bot.extensions:
+                await bot.reload_extension(ext)
+                results.append(f"✅ 再読み込み: `{ext}`")
+            else:
+                await bot.load_extension(ext)
+                results.append(f"🆕 新規読み込み: `{ext}`")
         except Exception as e:
-            results.append(f"❌ `{ext}` の再読み込みに失敗しました:\n```py\n{e}\n```")
+            logger.exception("Cogの読み込みに失敗しました: %s", ext)
+            results.append(f"❌ 失敗: `{ext}` ({type(e).__name__}: {e})")
 
-    # コマンド定義の変更も反映させるため再同期
-    try:
-        await bot.tree.sync()
-        results.append("🔄 スラッシュコマンドを同期しました。")
-    except Exception as e:
-        results.append(f"⚠️ コマンド同期に失敗しました: `{e}`")
+    if sync:
+        synced = await bot.tree.sync()
+        results.append(f"🔄 コマンド同期完了（{len(synced)} 件）")
 
     await interaction.followup.send("\n".join(results), ephemeral=True)
 
 
-bot.run(TOKEN)
+@reload_cogs.error
+async def reload_cogs_error(
+    interaction: discord.Interaction,
+    error: app_commands.AppCommandError,
+) -> None:
+    if isinstance(error, app_commands.MissingPermissions):
+        message = "このコマンドはサーバーの「管理者」権限を持つメンバーのみ実行できます。"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+        return
+    raise error
+
+
+def main() -> None:
+    token = os.getenv("DISCORD_TOKEN")
+    if not token:
+        raise RuntimeError(
+            ".env に DISCORD_TOKEN が設定されていません。値を確認してから再実行してください。"
+        )
+    bot.run(token, log_handler=None)
+
+
+if __name__ == "__main__":
+    main()
